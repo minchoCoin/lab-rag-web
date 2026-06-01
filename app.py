@@ -1,0 +1,604 @@
+from __future__ import annotations
+
+import re
+import sqlite3
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+MD_DIR = BASE_DIR / "md"
+PDF_DIR = BASE_DIR / "pdf"
+STATIC_DIR = BASE_DIR / "static"
+MODEL_NAME = "BAAI/bge-m3"
+MAX_SEQ_LENGTH = 8192
+EMBEDDING_DTYPE = np.float32
+CODEX_TIMEOUT_SECONDS = 120
+
+app = FastAPI(title="Lab Seminar RAG", version="0.1.0")
+app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
+app.mount("/md", StaticFiles(directory=MD_DIR), name="md")
+app.mount("/pdf", StaticFiles(directory=PDF_DIR), name="pdf")
+
+
+class Filters(BaseModel):
+    year: int | None = None
+    month: int | None = None
+    day: int | None = None
+    presenter: str | None = None
+
+
+class SearchRequest(BaseModel):
+    db: str = "rag_512.db"
+    query: str = Field(min_length=1)
+    mode: Literal["vector", "columns", "hybrid"] = "hybrid"
+    top_k: int = Field(default=8, ge=1, le=30)
+    filters: Filters = Field(default_factory=Filters)
+    document_path: str | None = None
+
+
+class ChatRequest(SearchRequest):
+    pass
+
+
+@dataclass
+class VectorIndex:
+    signature: tuple[int, int]
+    ids: np.ndarray
+    matrix: np.ndarray
+    rows: list[dict[str, Any]]
+
+
+_vector_cache: dict[str, VectorIndex] = {}
+
+
+def db_path(db_name: str) -> Path:
+    name = Path(db_name).name
+    path = BASE_DIR / name
+    if name != db_name or not name.endswith(".db") or not path.exists():
+        raise HTTPException(status_code=404, detail=f"Unknown database: {db_name}")
+    return path
+
+
+@contextmanager
+def connect(db_name: str):
+    conn = sqlite3.connect(db_path(db_name))
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def available_databases() -> list[str]:
+    names = sorted(path.name for path in BASE_DIR.glob("rag*.db") if path.is_file())
+    preferred = ["rag_512.db", "rag_1024.db", "rag_page.db"]
+    return [name for name in preferred if name in names] + [
+        name for name in names if name not in preferred
+    ]
+
+
+@lru_cache(maxsize=1)
+def embedding_model():
+    from sentence_transformers import SentenceTransformer
+
+    model = SentenceTransformer(MODEL_NAME, local_files_only=True)
+    if hasattr(model, "max_seq_length"):
+        model.max_seq_length = MAX_SEQ_LENGTH
+    return model
+
+
+def encode_query(text: str) -> np.ndarray:
+    model = embedding_model()
+    vector = model.encode(
+        [text],
+        normalize_embeddings=True,
+        convert_to_numpy=True,
+        show_progress_bar=False,
+    )[0]
+    return np.asarray(vector, dtype=EMBEDDING_DTYPE)
+
+
+def vector_index(db_name: str) -> VectorIndex:
+    path = db_path(db_name)
+    signature = (path.stat().st_mtime_ns, path.stat().st_size)
+    cached = _vector_cache.get(path.name)
+    if cached and cached.signature == signature:
+        return cached
+
+    rows: list[dict[str, Any]] = []
+    vectors: list[np.ndarray] = []
+    with connect(path.name) as conn:
+        for row in conn.execute(
+            """
+            SELECT
+                c.id AS chunk_id, c.chunk_index, c.start_char, c.end_char,
+                c.char_count, c.content, c.embedding,
+                d.id AS document_id, d.relative_path, d.folder, d.year, d.month,
+                d.day, d.presenter, d.title
+            FROM chunks c
+            JOIN documents d ON d.id = c.document_id
+            ORDER BY c.id
+            """
+        ):
+            item = dict(row)
+            blob = item.pop("embedding")
+            vectors.append(np.frombuffer(blob, dtype=EMBEDDING_DTYPE))
+            rows.append(item)
+
+    if not vectors:
+        raise HTTPException(status_code=500, detail="Database has no chunk embeddings")
+
+    matrix = np.vstack(vectors).astype(EMBEDDING_DTYPE, copy=False)
+    ids = np.asarray([row["chunk_id"] for row in rows], dtype=np.int64)
+    index = VectorIndex(signature=signature, ids=ids, matrix=matrix, rows=rows)
+    _vector_cache[path.name] = index
+    return index
+
+
+def row_matches_filters(row: dict[str, Any], filters: Filters, document_path: str | None = None) -> bool:
+    if document_path and row.get("relative_path") != document_path:
+        return False
+    if filters.year is not None and row.get("year") != filters.year:
+        return False
+    if filters.month is not None and row.get("month") != filters.month:
+        return False
+    if filters.day is not None and row.get("day") != filters.day:
+        return False
+    if filters.presenter:
+        presenter = str(row.get("presenter") or "").lower()
+        if filters.presenter.lower() not in presenter:
+            return False
+    return True
+
+
+def filter_sql(filters: Filters, alias: str = "d", document_path: str | None = None) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if document_path:
+        clauses.append(f"{alias}.relative_path = ?")
+        params.append(document_path)
+    if filters.year is not None:
+        clauses.append(f"{alias}.year = ?")
+        params.append(filters.year)
+    if filters.month is not None:
+        clauses.append(f"{alias}.month = ?")
+        params.append(filters.month)
+    if filters.day is not None:
+        clauses.append(f"{alias}.day = ?")
+        params.append(filters.day)
+    if filters.presenter:
+        clauses.append(f"COALESCE({alias}.presenter, '') LIKE ?")
+        params.append(f"%{filters.presenter}%")
+    return (" AND " + " AND ".join(clauses), params) if clauses else ("", params)
+
+
+def request_document_path(document_path: str | None) -> str | None:
+    if not document_path:
+        return None
+    safe_md_path(document_path)
+    return document_path
+
+
+DATE_PATTERNS = [
+    re.compile(r"(?P<year>20\d{2})\s*년\s*(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일?"),
+    re.compile(r"(?P<year>20\d{2})\s*[-./,]\s*(?P<month>\d{1,2})\s*[-./,]\s*(?P<day>\d{1,2})"),
+    re.compile(r"(?<!\d)(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})(?!\d)"),
+]
+YEAR_PATTERN = re.compile(r"(?<!\d)(?P<year>20\d{2})\s*년?(?!\d)")
+
+
+def parse_query_date(query: str) -> Filters:
+    for pattern in DATE_PATTERNS:
+        match = pattern.search(query)
+        if not match:
+            continue
+        year = int(match.group("year"))
+        month = int(match.group("month"))
+        day = int(match.group("day"))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return Filters(year=year, month=month, day=day)
+
+    match = YEAR_PATTERN.search(query)
+    if match:
+        return Filters(year=int(match.group("year")))
+    return Filters()
+
+
+def known_presenters(db_name: str) -> list[str]:
+    with connect(db_name) as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT TRIM(presenter) AS presenter
+            FROM documents
+            WHERE presenter IS NOT NULL AND TRIM(presenter) != ''
+            """
+        ).fetchall()
+    return sorted((row["presenter"] for row in rows), key=len, reverse=True)
+
+
+def infer_query_presenter(db_name: str | None, query: str) -> str | None:
+    if not db_name:
+        return None
+    compact_query = re.sub(r"\s+", "", query)
+    for presenter in known_presenters(db_name):
+        if presenter in query or re.sub(r"\s+", "", presenter) in compact_query:
+            return presenter
+    return None
+
+
+def merge_query_filters(filters: Filters, query: str, db_name: str | None = None) -> Filters:
+    inferred = parse_query_date(query)
+    return Filters(
+        year=filters.year if filters.year is not None else inferred.year,
+        month=filters.month if filters.month is not None else inferred.month,
+        day=filters.day if filters.day is not None else inferred.day,
+        presenter=filters.presenter or infer_query_presenter(db_name, query),
+    )
+
+
+def make_result(row: dict[str, Any], score: float, search_type: str) -> dict[str, Any]:
+    content = row.get("content") or ""
+    return {
+        "score": float(score),
+        "search_type": search_type,
+        "chunk_id": row["chunk_id"],
+        "document_id": row["document_id"],
+        "chunk_index": row["chunk_index"],
+        "title": row["title"],
+        "presenter": row.get("presenter"),
+        "year": row.get("year"),
+        "month": row.get("month"),
+        "day": row.get("day"),
+        "folder": row.get("folder"),
+        "relative_path": row["relative_path"],
+        "start_char": row.get("start_char"),
+        "end_char": row.get("end_char"),
+        "char_count": row.get("char_count"),
+        "snippet": snippet(content),
+        "content": content,
+    }
+
+
+def snippet(text: str, max_len: int = 520) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip() + "..."
+
+
+def vector_search(req: SearchRequest, limit: int | None = None) -> list[dict[str, Any]]:
+    index = vector_index(req.db)
+    query_vector = encode_query(req.query)
+    scores = index.matrix @ query_vector
+    effective_filters = merge_query_filters(req.filters, req.query, req.db)
+    document_path = request_document_path(req.document_path)
+    candidate_indexes = [
+        idx
+        for idx, row in enumerate(index.rows)
+        if row_matches_filters(row, effective_filters, document_path)
+    ]
+    if not candidate_indexes:
+        return []
+
+    candidate_scores = scores[candidate_indexes]
+    take = min(limit or req.top_k, len(candidate_indexes))
+    if take <= 0:
+        return []
+    local = np.argpartition(-candidate_scores, take - 1)[:take]
+    ordered = local[np.argsort(-candidate_scores[local])]
+
+    results = []
+    for local_idx in ordered:
+        row_idx = candidate_indexes[int(local_idx)]
+        results.append(make_result(index.rows[row_idx], float(scores[row_idx]), "vector"))
+    return results
+
+
+def column_search(req: SearchRequest, limit: int | None = None) -> list[dict[str, Any]]:
+    limit = limit or req.top_k
+    like = f"%{req.query}%"
+    inferred_date = parse_query_date(req.query)
+    effective_filters = merge_query_filters(req.filters, req.query, req.db)
+    document_path = request_document_path(req.document_path)
+    where_filters, params = filter_sql(effective_filters, document_path=document_path)
+    has_metadata_filter = (
+        effective_filters.year is not None
+        or effective_filters.month is not None
+        or effective_filters.day is not None
+        or bool(effective_filters.presenter)
+    )
+
+    search_clauses = [
+        "d.title LIKE ?",
+        "COALESCE(d.presenter, '') LIKE ?",
+        "d.relative_path LIKE ?",
+        "COALESCE(d.folder, '') LIKE ?",
+        "CAST(COALESCE(d.year, '') AS TEXT) LIKE ?",
+        "CAST(COALESCE(d.month, '') AS TEXT) LIKE ?",
+        "CAST(COALESCE(d.day, '') AS TEXT) LIKE ?",
+        "c.content LIKE ?",
+    ]
+    search_params: list[Any] = [like, like, like, like, like, like, like, like]
+    if inferred_date.year is not None:
+        search_clauses.append("d.year = ?")
+        search_params.append(inferred_date.year)
+    if inferred_date.month is not None:
+        search_clauses.append("d.month = ?")
+        search_params.append(inferred_date.month)
+    if inferred_date.day is not None:
+        search_clauses.append("d.day = ?")
+        search_params.append(inferred_date.day)
+    if has_metadata_filter or document_path:
+        search_clauses.append("1 = 1")
+
+    first_chunk_only = "AND c.chunk_index = 0" if has_metadata_filter and not document_path else ""
+    sql = f"""
+        SELECT
+            c.id AS chunk_id, c.chunk_index, c.start_char, c.end_char,
+            c.char_count, c.content,
+            d.id AS document_id, d.relative_path, d.folder, d.year, d.month,
+            d.day, d.presenter, d.title
+        FROM documents d
+        JOIN chunks c ON c.document_id = d.id
+        WHERE ({" OR ".join(search_clauses)})
+        {where_filters}
+        {first_chunk_only}
+        ORDER BY d.year DESC, d.month DESC, d.day DESC, d.title, c.chunk_index
+        LIMIT ?
+    """
+    with connect(req.db) as conn:
+        rows = [dict(row) for row in conn.execute(sql, search_params + params + [limit])]
+    return [make_result(row, 1.0 / (idx + 1), "columns") for idx, row in enumerate(rows)]
+
+
+def run_search(req: SearchRequest) -> list[dict[str, Any]]:
+    if req.mode == "vector":
+        return vector_search(req)
+    if req.mode == "columns":
+        return column_search(req)
+
+    vector_results = vector_search(req, limit=req.top_k * 2)
+    column_results = column_search(req, limit=req.top_k * 2)
+    merged: dict[int, dict[str, Any]] = {}
+
+    for rank, result in enumerate(vector_results, start=1):
+        item = dict(result)
+        item["score"] = float(result["score"]) + 1.0 / (rank + 10)
+        item["search_type"] = "hybrid:vector"
+        merged[item["chunk_id"]] = item
+
+    for rank, result in enumerate(column_results, start=1):
+        item = merged.get(result["chunk_id"], dict(result))
+        item["score"] = float(item.get("score", 0.0)) + 1.0 / rank
+        item["search_type"] = (
+            "hybrid:both" if result["chunk_id"] in merged else "hybrid:columns"
+        )
+        merged[item["chunk_id"]] = item
+
+    return sorted(merged.values(), key=lambda row: row["score"], reverse=True)[: req.top_k]
+
+
+def safe_md_path(relative_path: str) -> Path:
+    path = (MD_DIR / relative_path).resolve()
+    if MD_DIR.resolve() not in path.parents and path != MD_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid Markdown path")
+    if not path.is_file() or path.suffix.lower() != ".md":
+        raise HTTPException(status_code=404, detail="Markdown file not found")
+    return path
+
+
+def safe_pdf_path_from_md(relative_path: str) -> tuple[Path, str]:
+    safe_md_path(relative_path)
+    pdf_relative_path = str(Path(relative_path).with_suffix(".pdf"))
+    path = (PDF_DIR / pdf_relative_path).resolve()
+    if PDF_DIR.resolve() not in path.parents and path != PDF_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid PDF path")
+    if not path.is_file() or path.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=404, detail="PDF file not found")
+    return path, pdf_relative_path
+
+
+def build_answer(query: str, results: list[dict[str, Any]]) -> str:
+    if not results:
+        return "선택한 DB에서 관련 정보를 찾지 못했습니다. DB나 검색 방식을 바꿔서 다시 시도해 보세요."
+
+    lines = [f"질문: {query}", "", "관련성이 높은 세미나 자료입니다."]
+    for idx, row in enumerate(results[:5], start=1):
+        date = "-".join(
+            str(value).zfill(2) if pos else str(value)
+            for pos, value in enumerate([row.get("year"), row.get("month"), row.get("day")])
+            if value is not None
+        ) or "date unknown"
+        presenter = row.get("presenter") or "presenter unknown"
+        lines.append(
+            f"{idx}. {row['title']} ({date}, {presenter})\n"
+            f"   path: {row['relative_path']}\n"
+            f"   evidence: {row['snippet']}"
+        )
+    return "\n".join(lines)
+
+
+def codex_answer(query: str, db_name: str, mode: str, results: list[dict[str, Any]]) -> str:
+    if not results:
+        return build_answer(query, results)
+
+    context_blocks = []
+    for idx, row in enumerate(results[:8], start=1):
+        context_blocks.append(
+            "\n".join(
+                [
+                    f"[{idx}] title: {row['title']}",
+                    f"path: {row['relative_path']}",
+                    f"presenter: {row.get('presenter') or 'unknown'}",
+                    f"date: {row.get('year') or 'unknown'}-{row.get('month') or '??'}-{row.get('day') or '??'}",
+                    f"chunk_index: {row['chunk_index']}",
+                    f"search_type: {row['search_type']}",
+                    f"score: {row['score']:.4f}",
+                    "content:",
+                    row["content"][:5000],
+                ]
+            )
+        )
+
+    prompt = f"""너는 lab_seminar RAG 웹사이트의 답변 생성기다.
+아래 검색 결과 context만 근거로 사용해서 한국어로 답변하라.
+파일 시스템, 쉘 명령, 외부 검색 도구를 사용하지 말고 제공된 context만 읽어라.
+근거에 없는 내용은 추측하지 말고 없다고 말하라.
+답변 마지막에는 사용한 근거 번호와 파일 경로를 짧게 적어라.
+
+DB: {db_name}
+검색 방식: {mode}
+질문: {query}
+
+Context:
+{chr(10).join(context_blocks)}
+"""
+
+    with tempfile.NamedTemporaryFile("r+", encoding="utf-8", suffix=".txt") as output:
+        try:
+            completed = subprocess.run(
+                [
+                    "codex",
+                    "exec",
+                    "--cd",
+                    str(BASE_DIR),
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--ephemeral",
+                    "--color",
+                    "never",
+                    "--output-last-message",
+                    output.name,
+                    "-",
+                ],
+                input=prompt,
+                text=True,
+                capture_output=True,
+                timeout=CODEX_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                "Codex 답변 생성 시간이 초과되었습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
+                + build_answer(query, results)
+            )
+        except FileNotFoundError:
+            return (
+                "codex CLI를 찾을 수 없습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
+                + build_answer(query, results)
+            )
+
+        output.seek(0)
+        answer = output.read().strip()
+        if answer:
+            return answer
+
+    if completed.returncode != 0:
+        return (
+            "Codex 답변 생성에 실패했습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
+            + build_answer(query, results)
+            + f"\n\ncodex stderr:\n{completed.stderr[-1200:]}"
+        )
+    return build_answer(query, results)
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/databases")
+def databases() -> dict[str, Any]:
+    items = []
+    for name in available_databases():
+        with connect(name) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+            docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        items.append(
+            {
+                "name": name,
+                "documents": docs,
+                "chunks": chunks,
+                "strategy": meta.get("chunking_strategy"),
+                "chunk_tokens": meta.get("chunk_tokens"),
+                "heading_no_limit": meta.get("heading_no_limit"),
+            }
+        )
+    return {"databases": items}
+
+
+@app.get("/api/documents")
+def documents(
+    db: str = Query(default="rag_512.db"),
+    q: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    like = f"%{q}%"
+    if q:
+        where = "WHERE title LIKE ? OR COALESCE(presenter, '') LIKE ? OR relative_path LIKE ? OR COALESCE(folder, '') LIKE ?"
+        params: list[Any] = [like, like, like, like]
+    else:
+        where = ""
+        params = []
+
+    with connect(db) as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM documents {where}", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT id, relative_path, folder, year, month, day, presenter, title,
+                   char_count, chunk_count
+            FROM documents
+            {where}
+            ORDER BY year DESC, month DESC, day DESC, relative_path
+            LIMIT ? OFFSET ?
+            """,
+            params + [limit, offset],
+        ).fetchall()
+    return {"total": total, "documents": [dict(row) for row in rows]}
+
+
+@app.get("/api/markdown")
+def markdown(path: str) -> dict[str, Any]:
+    md_path = safe_md_path(path)
+    return {
+        "relative_path": path,
+        "content": md_path.read_text(encoding="utf-8", errors="replace"),
+    }
+
+
+@app.get("/api/pdf")
+def pdf(path: str) -> dict[str, Any]:
+    _, pdf_relative_path = safe_pdf_path_from_md(path)
+    return {
+        "relative_path": path,
+        "pdf_relative_path": pdf_relative_path,
+    }
+
+
+@app.post("/api/search")
+def search(req: SearchRequest) -> dict[str, Any]:
+    db_path(req.db)
+    return {"results": run_search(req)}
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest) -> dict[str, Any]:
+    db_path(req.db)
+    results = run_search(req)
+    return {"answer": codex_answer(req.query, req.db, req.mode, results), "results": results}

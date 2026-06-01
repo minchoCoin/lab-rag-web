@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab Seminar RAG</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <main class="app-shell">
+    <aside class="sidebar">
+      <div class="brand-row">
+        <h1>Lab Seminar RAG</h1>
+        <div class="brand-actions">
+          <span id="dbStatus" class="status-pill">DB</span>
+          <button id="themeToggle" type="button" class="secondary-button theme-button" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+
+      <label class="field-label" for="dbSelect">Database</label>
+      <select id="dbSelect" class="control"></select>
+      <div id="dbMeta" class="meta-line"></div>
+
+      <div class="toolbar-row">
+        <div>
+          <label class="field-label" for="modeSelect">Search</label>
+          <select id="modeSelect" class="control">
+            <option value="hybrid">Hybrid</option>
+            <option value="vector">Vector</option>
+            <option value="columns">Columns</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="topK">Top K</label>
+          <input id="topK" class="control" type="number" min="1" max="30" value="8">
+        </div>
+      </div>
+
+      <label class="field-label" for="docSearch">PDF</label>
+      <input id="docSearch" class="control" type="search" placeholder="title, presenter, path">
+      <div id="docCount" class="meta-line"></div>
+      <div id="docList" class="doc-list"></div>
+    </aside>
+
+    <section id="workbench" class="workbench viewer-hidden">
+      <section class="chat-pane">
+        <div class="chat-toolbar">
+          <button id="showPdfButton" type="button" class="secondary-button">Show PDF</button>
+        </div>
+        <div class="question-row">
+          <textarea id="questionInput" rows="3" placeholder="Ask a question"></textarea>
+          <button id="askButton" type="button">Search</button>
+        </div>
+        <div id="answerBox" class="answer-box"></div>
+        <div id="resultList" class="result-list"></div>
+      </section>
+
+      <section id="viewerPane" class="viewer-pane is-hidden">
+        <div class="viewer-header">
+          <div>
+            <div id="viewerTitle" class="viewer-title">Select a document</div>
+            <div id="viewerPath" class="viewer-path"></div>
+          </div>
+          <button id="hidePdfButton" type="button" class="secondary-button">Hide PDF</button>
+        </div>
+        <div id="pdfViewer" class="pdf-viewer">
+          <div class="viewer-empty">Select a document on the left to display its PDF.</div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
