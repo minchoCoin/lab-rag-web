@@ -30,7 +30,7 @@ pip install -r requirements.txt
 ```sh
 python convert_pptx_to_md.py
 python convert_pptx_to_pdf.py
-python build_rag_db.py
+python build_rag_db.py --db-path rag_256.db --chunk-tokens 256 --chunk-token-overlap 40 --rebuild
 ```
 
 ## run app
