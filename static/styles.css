@@ -148,7 +148,7 @@ h1 {
 
 .toolbar-row {
   display: grid;
-  grid-template-columns: 1fr 92px;
+  grid-template-columns: 1fr 1fr 92px;
   gap: 10px;
 }
 
@@ -258,6 +258,62 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 }
 
 .secondary-button:hover { background: var(--inline-code); }
+
+.search-status {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+  padding: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.search-status.is-complete {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.search-status.is-error {
+  border-color: var(--danger);
+}
+
+.search-status-text {
+  color: var(--text);
+  font-weight: 720;
+  margin-bottom: 6px;
+}
+
+.search-log {
+  max-height: 112px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.search-log-item {
+  overflow-wrap: anywhere;
+}
+
+.refine-box {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+  padding: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.refine-title {
+  color: var(--text);
+  font-weight: 720;
+  margin-bottom: 4px;
+}
 
 .answer-box {
   margin-top: 12px;

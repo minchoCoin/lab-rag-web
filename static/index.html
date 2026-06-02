@@ -23,6 +23,13 @@
 
       <div class="toolbar-row">
         <div>
+          <label class="field-label" for="queryModeSelect">Query</label>
+          <select id="queryModeSelect" class="control">
+            <option value="manual">Manual</option>
+            <option value="refine">Refine</option>
+          </select>
+        </div>
+        <div>
           <label class="field-label" for="modeSelect">Search</label>
           <select id="modeSelect" class="control">
             <option value="hybrid">Hybrid</option>
@@ -51,6 +58,11 @@
           <textarea id="questionInput" rows="3" placeholder="Ask a question"></textarea>
           <button id="askButton" type="button">Search</button>
         </div>
+        <div id="searchStatus" class="search-status hidden" aria-live="polite">
+          <div id="searchStatusText" class="search-status-text">Searching...</div>
+          <div id="searchLog" class="search-log"></div>
+        </div>
+        <div id="refineBox" class="refine-box hidden"></div>
         <div id="answerBox" class="answer-box"></div>
         <div id="resultList" class="result-list"></div>
       </section>

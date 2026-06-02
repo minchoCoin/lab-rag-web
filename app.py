@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import subprocess
@@ -42,9 +43,11 @@ class SearchRequest(BaseModel):
     db: str = "rag_512.db"
     query: str = Field(min_length=1)
     mode: Literal["vector", "columns", "hybrid"] = "hybrid"
+    query_mode: Literal["manual", "refine"] = "manual"
     top_k: int = Field(default=8, ge=1, le=30)
     filters: Filters = Field(default_factory=Filters)
     document_path: str | None = None
+    infer_metadata: bool = True
 
 
 class ChatRequest(SearchRequest):
@@ -82,7 +85,7 @@ def connect(db_name: str):
 
 def available_databases() -> list[str]:
     names = sorted(path.name for path in BASE_DIR.glob("rag*.db") if path.is_file())
-    preferred = ["rag_512.db", "rag_1024.db", "rag_page.db"]
+    preferred = ["rag_512.db", "rag_256.db", "rag_128.db", "rag_1024.db", "rag_page.db"]
     return [name for name in preferred if name in names] + [
         name for name in names if name not in preferred
     ]
@@ -237,13 +240,19 @@ def infer_query_presenter(db_name: str | None, query: str) -> str | None:
     return None
 
 
-def merge_query_filters(filters: Filters, query: str, db_name: str | None = None) -> Filters:
-    inferred = parse_query_date(query)
+def merge_query_filters(
+    filters: Filters,
+    query: str,
+    db_name: str | None = None,
+    infer_metadata: bool = True,
+) -> Filters:
+    inferred = parse_query_date(query) if infer_metadata else Filters()
+    inferred_presenter = infer_query_presenter(db_name, query) if infer_metadata else None
     return Filters(
         year=filters.year if filters.year is not None else inferred.year,
         month=filters.month if filters.month is not None else inferred.month,
         day=filters.day if filters.day is not None else inferred.day,
-        presenter=filters.presenter or infer_query_presenter(db_name, query),
+        presenter=filters.presenter or inferred_presenter,
     )
 
 
@@ -281,7 +290,7 @@ def vector_search(req: SearchRequest, limit: int | None = None) -> list[dict[str
     index = vector_index(req.db)
     query_vector = encode_query(req.query)
     scores = index.matrix @ query_vector
-    effective_filters = merge_query_filters(req.filters, req.query, req.db)
+    effective_filters = merge_query_filters(req.filters, req.query, req.db, req.infer_metadata)
     document_path = request_document_path(req.document_path)
     candidate_indexes = [
         idx
@@ -308,8 +317,8 @@ def vector_search(req: SearchRequest, limit: int | None = None) -> list[dict[str
 def column_search(req: SearchRequest, limit: int | None = None) -> list[dict[str, Any]]:
     limit = limit or req.top_k
     like = f"%{req.query}%"
-    inferred_date = parse_query_date(req.query)
-    effective_filters = merge_query_filters(req.filters, req.query, req.db)
+    inferred_date = parse_query_date(req.query) if req.infer_metadata else Filters()
+    effective_filters = merge_query_filters(req.filters, req.query, req.db, req.infer_metadata)
     document_path = request_document_path(req.document_path)
     where_filters, params = filter_sql(effective_filters, document_path=document_path)
     has_metadata_filter = (
@@ -409,6 +418,191 @@ def safe_pdf_path_from_md(relative_path: str) -> tuple[Path, str]:
     return path, pdf_relative_path
 
 
+def model_payload(model: BaseModel) -> dict[str, Any]:
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    return model.dict()
+
+
+def clamp_top_k(value: Any, fallback: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(1, min(30, parsed))
+
+
+def normalize_filters(value: Any) -> Filters:
+    if not isinstance(value, dict):
+        return Filters()
+
+    cleaned: dict[str, Any] = {}
+    for key in ("year", "month", "day"):
+        raw = value.get(key)
+        if raw in (None, "", "null"):
+            cleaned[key] = None
+            continue
+        try:
+            cleaned[key] = int(raw)
+        except (TypeError, ValueError):
+            cleaned[key] = None
+
+    presenter = value.get("presenter")
+    cleaned["presenter"] = str(presenter).strip() if presenter not in (None, "") else None
+    return Filters(**cleaned)
+
+
+def validate_refined_filters(db_name: str, filters: Filters) -> Filters:
+    if not filters.presenter:
+        return filters
+
+    requested = re.sub(r"\s+", "", filters.presenter).lower()
+    for presenter in known_presenters(db_name):
+        compact = re.sub(r"\s+", "", presenter).lower()
+        if requested == compact or requested in compact:
+            return Filters(
+                year=filters.year,
+                month=filters.month,
+                day=filters.day,
+                presenter=presenter,
+            )
+
+    return Filters(year=filters.year, month=filters.month, day=filters.day)
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("Codex did not return a JSON object")
+    return json.loads(cleaned[start : end + 1])
+
+
+def run_codex_exec(prompt: str) -> tuple[int, str, str]:
+    with tempfile.NamedTemporaryFile("r+", encoding="utf-8", suffix=".txt") as output:
+        completed = subprocess.run(
+            [
+                "codex",
+                "exec",
+                "--cd",
+                str(BASE_DIR),
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--output-last-message",
+                output.name,
+                "-",
+            ],
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=CODEX_TIMEOUT_SECONDS,
+            check=False,
+        )
+        output.seek(0)
+        answer = output.read().strip()
+    return completed.returncode, answer, completed.stderr
+
+
+def refine_search_request(req: SearchRequest) -> tuple[SearchRequest, dict[str, Any]]:
+    if req.query_mode == "manual":
+        return req, {"mode": "manual"}
+
+    prompt = f"""You are a query planner for a lab seminar RAG search system.
+Convert the user's prompt into a safe structured retrieval plan.
+Return only one JSON object. Do not include Markdown, comments, SQL, or extra text.
+
+The application has a SQLite-backed RAG database with this schema shape:
+- documents(year, month, day, presenter, title, folder, relative_path)
+- chunks(content, embedding)
+
+Search modes:
+- "vector": use semantic chunk embedding search.
+- "columns": use document metadata and exact text matching.
+- "hybrid": combine vector and column search.
+
+Rules:
+- Rewrite long prompts into concise retrieval terms.
+- For job postings, resumes, project descriptions, or long requirements, focus the query on skills, methods, domains, model families, hardware, datasets, and research topics.
+- Do not treat dates, company names, locations, or people inside a pasted job posting as seminar metadata unless the user explicitly asks to filter seminars by them.
+- Use metadata filters only when the user clearly asks for seminar year, month, day, or presenter.
+- Use null for unknown filter fields.
+- Keep top_k between 1 and 30.
+- Never generate raw SQL. The backend will execute only the JSON plan with bound parameters.
+
+Current UI search mode: {req.mode}
+Current UI top_k: {req.top_k}
+
+Required JSON shape:
+{{
+  "query": "short query for retrieval",
+  "mode": "vector" | "columns" | "hybrid",
+  "filters": {{"year": null, "month": null, "day": null, "presenter": null}},
+  "top_k": {req.top_k},
+  "reason": "brief English reason for the plan"
+}}
+
+User prompt:
+{req.query}
+"""
+
+    try:
+        returncode, output, stderr = run_codex_exec(prompt)
+        if returncode != 0 and not output:
+            raise RuntimeError(stderr[-1000:] or f"codex exited with {returncode}")
+        plan = extract_json_object(output)
+    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        fallback = model_payload(req)
+        fallback["query_mode"] = "manual"
+        return SearchRequest(**fallback), {
+            "mode": "refine",
+            "status": "failed",
+            "original_query": req.query,
+            "query": req.query,
+            "search_mode": req.mode,
+            "filters": model_payload(req.filters),
+            "top_k": req.top_k,
+            "reason": f"Refinement failed; manual search was used. {exc}",
+        }
+
+    query = str(plan.get("query") or req.query).strip() or req.query
+    search_mode = str(plan.get("mode") or req.mode).strip().lower()
+    if search_mode not in {"vector", "columns", "hybrid"}:
+        search_mode = req.mode
+    filters = validate_refined_filters(req.db, normalize_filters(plan.get("filters")))
+    top_k = clamp_top_k(plan.get("top_k"), req.top_k)
+
+    refined_data = model_payload(req)
+    refined_data.update(
+        {
+            "query": query,
+            "mode": search_mode,
+            "query_mode": "manual",
+            "top_k": top_k,
+            "filters": filters,
+            "infer_metadata": False,
+        }
+    )
+    refined_req = SearchRequest(**refined_data)
+    return refined_req, {
+        "mode": "refine",
+        "status": "ok",
+        "original_query": req.query,
+        "query": query,
+        "search_mode": search_mode,
+        "filters": model_payload(filters),
+        "top_k": top_k,
+        "reason": str(plan.get("reason") or "").strip(),
+    }
+
+
 def build_answer(query: str, results: list[dict[str, Any]]) -> str:
     if not results:
         return "선택한 DB에서 관련 정보를 찾지 못했습니다. DB나 검색 방식을 바꿔서 다시 시도해 보세요."
@@ -451,65 +645,41 @@ def codex_answer(query: str, db_name: str, mode: str, results: list[dict[str, An
             )
         )
 
-    prompt = f"""너는 lab_seminar RAG 웹사이트의 답변 생성기다.
-아래 검색 결과 context만 근거로 사용해서 한국어로 답변하라.
-파일 시스템, 쉘 명령, 외부 검색 도구를 사용하지 말고 제공된 context만 읽어라.
-근거에 없는 내용은 추측하지 말고 없다고 말하라.
-답변 마지막에는 사용한 근거 번호와 파일 경로를 짧게 적어라.
+    prompt = f"""You are the answer generator for the lab_seminar RAG website.
+Answer in Korean. Use only the search-result context below as evidence.
+Do not use the file system, shell commands, external search tools, or unstated knowledge.
+If the evidence is not present in the context, say that it is not available.
+End the answer with a short list of the evidence numbers and file paths you used.
 
 DB: {db_name}
-검색 방식: {mode}
-질문: {query}
+Search mode: {mode}
+User question: {query}
 
 Context:
 {chr(10).join(context_blocks)}
 """
 
-    with tempfile.NamedTemporaryFile("r+", encoding="utf-8", suffix=".txt") as output:
-        try:
-            completed = subprocess.run(
-                [
-                    "codex",
-                    "exec",
-                    "--cd",
-                    str(BASE_DIR),
-                    "--skip-git-repo-check",
-                    "--sandbox",
-                    "read-only",
-                    "--ephemeral",
-                    "--color",
-                    "never",
-                    "--output-last-message",
-                    output.name,
-                    "-",
-                ],
-                input=prompt,
-                text=True,
-                capture_output=True,
-                timeout=CODEX_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                "Codex 답변 생성 시간이 초과되었습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
-                + build_answer(query, results)
-            )
-        except FileNotFoundError:
-            return (
-                "codex CLI를 찾을 수 없습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
-                + build_answer(query, results)
-            )
+    try:
+        returncode, answer, stderr = run_codex_exec(prompt)
+    except subprocess.TimeoutExpired:
+        return (
+            "Codex 답변 생성 시간이 초과되었습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
+            + build_answer(query, results)
+        )
+    except FileNotFoundError:
+        return (
+            "codex CLI를 찾을 수 없습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
+            + build_answer(query, results)
+        )
 
-        output.seek(0)
-        answer = output.read().strip()
-        if answer:
-            return answer
+    if answer:
+        return answer
 
-    if completed.returncode != 0:
+    if returncode != 0:
         return (
             "Codex 답변 생성에 실패했습니다. 아래 검색 결과를 기준으로 확인하세요.\n\n"
             + build_answer(query, results)
-            + f"\n\ncodex stderr:\n{completed.stderr[-1200:]}"
+            + f"\n\ncodex stderr:\n{stderr[-1200:]}"
         )
     return build_answer(query, results)
 
@@ -594,11 +764,17 @@ def pdf(path: str) -> dict[str, Any]:
 @app.post("/api/search")
 def search(req: SearchRequest) -> dict[str, Any]:
     db_path(req.db)
-    return {"results": run_search(req)}
+    search_req, refinement = refine_search_request(req)
+    return {"results": run_search(search_req), "refinement": refinement}
 
 
 @app.post("/api/chat")
 def chat(req: ChatRequest) -> dict[str, Any]:
     db_path(req.db)
-    results = run_search(req)
-    return {"answer": codex_answer(req.query, req.db, req.mode, results), "results": results}
+    search_req, refinement = refine_search_request(req)
+    results = run_search(search_req)
+    return {
+        "answer": codex_answer(req.query, search_req.db, search_req.mode, results),
+        "results": results,
+        "refinement": refinement,
+    }

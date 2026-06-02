@@ -5,6 +5,9 @@ const state = {
   currentPdfRelativePath: '',
   pdfHidden: true,
   theme: 'light',
+  searchStartedAt: 0,
+  searchTimer: null,
+  searchLogFlags: new Set(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -263,6 +266,93 @@ function setBusy(isBusy) {
   $('askButton').textContent = isBusy ? 'Searching' : 'Search';
 }
 
+function elapsedSearchSeconds() {
+  if (!state.searchStartedAt) return '0.0';
+  return ((performance.now() - state.searchStartedAt) / 1000).toFixed(1);
+}
+
+function addSearchLog(message) {
+  const log = $('searchLog');
+  const item = document.createElement('div');
+  item.className = 'search-log-item';
+  item.textContent = `[${elapsedSearchSeconds()}s] ${message}`;
+  log.appendChild(item);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setSearchStatusText(text) {
+  $('searchStatusText').textContent = text;
+}
+
+function clearSearchTimer() {
+  if (state.searchTimer) {
+    clearInterval(state.searchTimer);
+    state.searchTimer = null;
+  }
+}
+
+function updateSearchTimer() {
+  setSearchStatusText(`Searching... ${elapsedSearchSeconds()}s`);
+  const elapsed = Number(elapsedSearchSeconds());
+  if (elapsed >= 1.0 && !state.searchLogFlags.has('backend')) {
+    state.searchLogFlags.add('backend');
+    addSearchLog('Waiting for backend response');
+  }
+  if (elapsed >= 5.0 && !state.searchLogFlags.has('codex')) {
+    state.searchLogFlags.add('codex');
+    addSearchLog('Codex planning or answer generation may still be running');
+  }
+}
+
+function startSearchProgress(payload) {
+  clearSearchTimer();
+  state.searchStartedAt = performance.now();
+  state.searchLogFlags = new Set();
+  $('searchStatus').classList.remove('hidden', 'is-complete', 'is-error');
+  $('searchLog').innerHTML = '';
+  setSearchStatusText('Searching... 0.0s');
+
+  addSearchLog('Preparing request');
+  addSearchLog(`Database: ${payload.db}`);
+  addSearchLog(`Search mode: ${payload.mode}`);
+  if (payload.query_mode === 'refine') {
+    addSearchLog('Refine mode: asking Codex to build a search plan');
+  } else {
+    addSearchLog('Manual mode: using the entered query');
+  }
+  if (payload.document_path) {
+    addSearchLog('Scope: current PPT only');
+  }
+  addSearchLog('Running retrieval and answer generation');
+
+  state.searchTimer = setInterval(updateSearchTimer, 100);
+}
+
+function finishSearchProgress(ok, data = null, error = null) {
+  const elapsed = elapsedSearchSeconds();
+  clearSearchTimer();
+  const status = $('searchStatus');
+  status.classList.toggle('is-complete', ok);
+  status.classList.toggle('is-error', !ok);
+
+  if (ok) {
+    setSearchStatusText(`Completed in ${elapsed}s`);
+    const refinement = data?.refinement;
+    if (refinement?.mode === 'refine') {
+      if (refinement.status === 'ok') {
+        addSearchLog(`Refined query: ${refinement.query || '(empty)'}`);
+      } else {
+        addSearchLog(refinement.reason || 'Refinement failed; manual search was used');
+      }
+    }
+    addSearchLog(`Retrieved ${(data?.results || []).length} results`);
+    addSearchLog(`Completed in ${elapsed}s`);
+  } else {
+    setSearchStatusText(`Failed after ${elapsed}s`);
+    addSearchLog(error?.message || 'Search failed');
+  }
+}
+
 function formatDate(doc) {
   const parts = [doc.year, doc.month, doc.day].filter((v) => v !== null && v !== undefined);
   return parts.length ? parts.map((v, i) => i === 0 ? v : String(v).padStart(2, '0')).join('-') : 'date unknown';
@@ -356,6 +446,30 @@ async function openDocument(relativePath, title = '') {
   await loadDocuments();
 }
 
+function renderRefinement(refinement) {
+  const box = $('refineBox');
+  if (!refinement || refinement.mode !== 'refine') {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+
+  const filters = refinement.filters || {};
+  const activeFilters = Object.entries(filters)
+    .filter(([, value]) => value !== null && value !== undefined && value !== '')
+    .map(([key, value]) => `${key}: ${value}`)
+    .join(', ') || 'none';
+
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="refine-title">Refined search</div>
+    <div><strong>Query</strong>: ${escapeHtml(refinement.query || '')}</div>
+    <div><strong>Search</strong>: ${escapeHtml(refinement.search_mode || '')} · <strong>Top K</strong>: ${escapeHtml(refinement.top_k || '')}</div>
+    <div><strong>Filters</strong>: ${escapeHtml(activeFilters)}</div>
+    ${refinement.reason ? `<div><strong>Reason</strong>: ${escapeHtml(refinement.reason)}</div>` : ''}
+  `;
+}
+
 function renderResults(results) {
   const list = $('resultList');
   list.innerHTML = '';
@@ -379,26 +493,34 @@ async function askQuestion() {
   if (!query) return;
   setBusy(true);
   $('answerBox').textContent = '';
+  $('refineBox').classList.add('hidden');
+  $('refineBox').innerHTML = '';
   $('resultList').innerHTML = '';
+  let payload = null;
   try {
-    const payload = {
+    payload = {
       db: state.selectedDb,
       query,
       mode: $('modeSelect').value,
+      query_mode: $('queryModeSelect').value,
       top_k: Number($('topK').value || 8),
       filters: {},
     };
     if (isCurrentDocumentScopeActive()) {
       payload.document_path = state.currentPath;
     }
+    startSearchProgress(payload);
     const data = await api('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    renderRefinement(data.refinement);
     $('answerBox').innerHTML = renderMarkdown(data.answer || '', '');
     renderResults(data.results || []);
+    finishSearchProgress(true, data);
   } catch (error) {
+    finishSearchProgress(false, null, error);
     $('answerBox').innerHTML = `<span class="error-text">${escapeHtml(error.message)}</span>`;
   } finally {
     setBusy(false);
