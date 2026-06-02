@@ -1,0 +1,6 @@
+pptx2md
+Wand
+fastapi
+FlagEmbedding
+uvicorn
+# apt-get install libmagickwand-dev
