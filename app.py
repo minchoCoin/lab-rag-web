@@ -37,6 +37,7 @@ class Filters(BaseModel):
     month: int | None = None
     day: int | None = None
     presenter: str | None = None
+    seminar_type: str | None = None
 
 
 class SearchRequest(BaseModel):
@@ -83,6 +84,23 @@ def connect(db_name: str):
         conn.close()
 
 
+def table_has_column(db_name: str, table: str, column: str) -> bool:
+    with connect(db_name) as conn:
+        return any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def optional_column_expr(
+    db_name: str,
+    table: str,
+    column: str,
+    alias: str,
+    default: str = "NULL",
+) -> str:
+    if table_has_column(db_name, table, column):
+        return f"{alias}.{column} AS {column}"
+    return f"{default} AS {column}"
+
+
 def available_databases() -> list[str]:
     names = sorted(path.name for path in BASE_DIR.glob("rag*.db") if path.is_file())
     preferred = ["rag_512.db", "rag_256.db", "rag_128.db", "rag_1024.db", "rag_page.db"]
@@ -121,14 +139,16 @@ def vector_index(db_name: str) -> VectorIndex:
 
     rows: list[dict[str, Any]] = []
     vectors: list[np.ndarray] = []
+    seminar_type_expr = optional_column_expr(path.name, "documents", "seminar_type", "d")
+    start_page_expr = optional_column_expr(path.name, "chunks", "start_page", "c")
     with connect(path.name) as conn:
         for row in conn.execute(
-            """
+            f"""
             SELECT
                 c.id AS chunk_id, c.chunk_index, c.start_char, c.end_char,
-                c.char_count, c.content, c.embedding,
-                d.id AS document_id, d.relative_path, d.folder, d.year, d.month,
-                d.day, d.presenter, d.title
+                {start_page_expr}, c.char_count, c.content, c.embedding,
+                d.id AS document_id, d.relative_path, d.folder, {seminar_type_expr},
+                d.year, d.month, d.day, d.presenter, d.title
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             ORDER BY c.id
@@ -162,10 +182,19 @@ def row_matches_filters(row: dict[str, Any], filters: Filters, document_path: st
         presenter = str(row.get("presenter") or "").lower()
         if filters.presenter.lower() not in presenter:
             return False
+    if filters.seminar_type:
+        seminar_type = str(row.get("seminar_type") or "").lower()
+        if filters.seminar_type.lower() != seminar_type:
+            return False
     return True
 
 
-def filter_sql(filters: Filters, alias: str = "d", document_path: str | None = None) -> tuple[str, list[Any]]:
+def filter_sql(
+    filters: Filters,
+    alias: str = "d",
+    document_path: str | None = None,
+    db_name: str | None = None,
+) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if document_path:
@@ -183,6 +212,9 @@ def filter_sql(filters: Filters, alias: str = "d", document_path: str | None = N
     if filters.presenter:
         clauses.append(f"COALESCE({alias}.presenter, '') LIKE ?")
         params.append(f"%{filters.presenter}%")
+    if filters.seminar_type and db_name and table_has_column(db_name, "documents", "seminar_type"):
+        clauses.append(f"{alias}.seminar_type = ?")
+        params.append(filters.seminar_type)
     return (" AND " + " AND ".join(clauses), params) if clauses else ("", params)
 
 
@@ -253,6 +285,7 @@ def merge_query_filters(
         month=filters.month if filters.month is not None else inferred.month,
         day=filters.day if filters.day is not None else inferred.day,
         presenter=filters.presenter or inferred_presenter,
+        seminar_type=filters.seminar_type,
     )
 
 
@@ -270,9 +303,11 @@ def make_result(row: dict[str, Any], score: float, search_type: str) -> dict[str
         "month": row.get("month"),
         "day": row.get("day"),
         "folder": row.get("folder"),
+        "seminar_type": row.get("seminar_type"),
         "relative_path": row["relative_path"],
         "start_char": row.get("start_char"),
         "end_char": row.get("end_char"),
+        "start_page": row.get("start_page"),
         "char_count": row.get("char_count"),
         "snippet": snippet(content),
         "content": content,
@@ -320,12 +355,13 @@ def column_search(req: SearchRequest, limit: int | None = None) -> list[dict[str
     inferred_date = parse_query_date(req.query) if req.infer_metadata else Filters()
     effective_filters = merge_query_filters(req.filters, req.query, req.db, req.infer_metadata)
     document_path = request_document_path(req.document_path)
-    where_filters, params = filter_sql(effective_filters, document_path=document_path)
+    where_filters, params = filter_sql(effective_filters, document_path=document_path, db_name=req.db)
     has_metadata_filter = (
         effective_filters.year is not None
         or effective_filters.month is not None
         or effective_filters.day is not None
         or bool(effective_filters.presenter)
+        or bool(effective_filters.seminar_type)
     )
 
     search_clauses = [
@@ -339,6 +375,11 @@ def column_search(req: SearchRequest, limit: int | None = None) -> list[dict[str
         "c.content LIKE ?",
     ]
     search_params: list[Any] = [like, like, like, like, like, like, like, like]
+    seminar_type_expr = optional_column_expr(req.db, "documents", "seminar_type", "d")
+    start_page_expr = optional_column_expr(req.db, "chunks", "start_page", "c")
+    if table_has_column(req.db, "documents", "seminar_type"):
+        search_clauses.append("COALESCE(d.seminar_type, '') LIKE ?")
+        search_params.append(like)
     if inferred_date.year is not None:
         search_clauses.append("d.year = ?")
         search_params.append(inferred_date.year)
@@ -355,9 +396,9 @@ def column_search(req: SearchRequest, limit: int | None = None) -> list[dict[str
     sql = f"""
         SELECT
             c.id AS chunk_id, c.chunk_index, c.start_char, c.end_char,
-            c.char_count, c.content,
-            d.id AS document_id, d.relative_path, d.folder, d.year, d.month,
-            d.day, d.presenter, d.title
+            {start_page_expr}, c.char_count, c.content,
+            d.id AS document_id, d.relative_path, d.folder, {seminar_type_expr},
+            d.year, d.month, d.day, d.presenter, d.title
         FROM documents d
         JOIN chunks c ON c.document_id = d.id
         WHERE ({" OR ".join(search_clauses)})
@@ -449,6 +490,11 @@ def normalize_filters(value: Any) -> Filters:
 
     presenter = value.get("presenter")
     cleaned["presenter"] = str(presenter).strip() if presenter not in (None, "") else None
+    seminar_type = value.get("seminar_type")
+    if seminar_type in {"lab_seminar", "education_seminar", "thesis", "other"}:
+        cleaned["seminar_type"] = seminar_type
+    else:
+        cleaned["seminar_type"] = None
     return Filters(**cleaned)
 
 
@@ -465,9 +511,15 @@ def validate_refined_filters(db_name: str, filters: Filters) -> Filters:
                 month=filters.month,
                 day=filters.day,
                 presenter=presenter,
+                seminar_type=filters.seminar_type,
             )
 
-    return Filters(year=filters.year, month=filters.month, day=filters.day)
+    return Filters(
+        year=filters.year,
+        month=filters.month,
+        day=filters.day,
+        seminar_type=filters.seminar_type,
+    )
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -520,7 +572,7 @@ Convert the user's prompt into a safe structured retrieval plan.
 Return only one JSON object. Do not include Markdown, comments, SQL, or extra text.
 
 The application has a SQLite-backed RAG database with this schema shape:
-- documents(year, month, day, presenter, title, folder, relative_path)
+- documents(year, month, day, presenter, seminar_type, title, folder, relative_path)
 - chunks(content, embedding)
 
 Search modes:
@@ -532,7 +584,8 @@ Rules:
 - Rewrite long prompts into concise retrieval terms.
 - For job postings, resumes, project descriptions, or long requirements, focus the query on skills, methods, domains, model families, hardware, datasets, and research topics.
 - Do not treat dates, company names, locations, or people inside a pasted job posting as seminar metadata unless the user explicitly asks to filter seminars by them.
-- Use metadata filters only when the user clearly asks for seminar year, month, day, or presenter.
+- Use metadata filters only when the user clearly asks for seminar year, month, day, presenter, or seminar type.
+- seminar_type must be one of "lab_seminar", "education_seminar", "thesis", or "other" when used.
 - Use null for unknown filter fields.
 - Keep top_k between 1 and 30.
 - Never generate raw SQL. The backend will execute only the JSON plan with bound parameters.
@@ -544,7 +597,7 @@ Required JSON shape:
 {{
   "query": "short query for retrieval",
   "mode": "vector" | "columns" | "hybrid",
-  "filters": {{"year": null, "month": null, "day": null, "presenter": null}},
+  "filters": {{"year": null, "month": null, "day": null, "presenter": null, "seminar_type": null}},
   "top_k": {req.top_k},
   "reason": "brief English reason for the plan"
 }}
@@ -635,6 +688,7 @@ def codex_answer(query: str, db_name: str, mode: str, results: list[dict[str, An
                     f"[{idx}] title: {row['title']}",
                     f"path: {row['relative_path']}",
                     f"presenter: {row.get('presenter') or 'unknown'}",
+                    f"seminar_type: {row.get('seminar_type') or 'unknown'}",
                     f"date: {row.get('year') or 'unknown'}-{row.get('month') or '??'}-{row.get('day') or '??'}",
                     f"chunk_index: {row['chunk_index']}",
                     f"search_type: {row['search_type']}",
@@ -718,9 +772,20 @@ def documents(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     like = f"%{q}%"
+    has_seminar_type = table_has_column(db, "documents", "seminar_type")
+    seminar_type_select = "seminar_type" if has_seminar_type else "NULL AS seminar_type"
     if q:
-        where = "WHERE title LIKE ? OR COALESCE(presenter, '') LIKE ? OR relative_path LIKE ? OR COALESCE(folder, '') LIKE ?"
+        where_parts = [
+            "title LIKE ?",
+            "COALESCE(presenter, '') LIKE ?",
+            "relative_path LIKE ?",
+            "COALESCE(folder, '') LIKE ?",
+        ]
         params: list[Any] = [like, like, like, like]
+        if has_seminar_type:
+            where_parts.append("COALESCE(seminar_type, '') LIKE ?")
+            params.append(like)
+        where = "WHERE " + " OR ".join(where_parts)
     else:
         where = ""
         params = []
@@ -731,7 +796,7 @@ def documents(
         ).fetchone()[0]
         rows = conn.execute(
             f"""
-            SELECT id, relative_path, folder, year, month, day, presenter, title,
+            SELECT id, relative_path, folder, {seminar_type_select}, year, month, day, presenter, title,
                    char_count, chunk_count
             FROM documents
             {where}

@@ -6,14 +6,18 @@ import hashlib
 import re
 import sqlite3
 import sys
+import zipfile
+from bisect import bisect_right
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
+from xml.etree import ElementTree as ET
 
 import numpy as np
 
 
 DEFAULT_MD_DIR = Path("md")
+DEFAULT_PPTX_DIR = Path("pptx")
 DEFAULT_DB_PATH = Path("rag.db")
 DEFAULT_MODEL_NAME = "BAAI/bge-m3"
 EMBEDDING_DTYPE = "float32"
@@ -25,6 +29,8 @@ DATE6_RE = re.compile(r"(?<!\d)(?P<date>\d{6})(?!\d)")
 FOLDER_YEAR_MONTH_RE = re.compile(r"(?P<year>\d{4})년(?:\s*(?P<month>\d{1,2})월)?")
 IMAGE_LINE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 MARKDOWN_HEADING_RE = re.compile(r"(?m)^[ \t]{0,3}#{1,6}\s+.+$")
+PPTX_SLIDE_RE = re.compile(r"ppt/slides/slide(?P<number>\d+)\.xml$")
+MARKDOWN_ESCAPE_CHARS = set(r"\`*_{}[]()#+-.!|<>:~")
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,6 +38,7 @@ def parse_args() -> argparse.Namespace:
         description="Build a SQLite RAG database from Markdown files using BAAI/bge-m3."
     )
     parser.add_argument("--md-dir", type=Path, default=DEFAULT_MD_DIR)
+    parser.add_argument("--pptx-dir", type=Path, default=DEFAULT_PPTX_DIR)
     parser.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -99,6 +106,158 @@ def clean_text(text: str, keep_image_links: bool) -> str:
         text = IMAGE_LINE_RE.sub("", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def normalize_for_match(text: str) -> str:
+    normalized, _ = normalize_for_match_with_offsets(text)
+    return normalized
+
+
+def normalize_for_match_with_offsets(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    offsets: list[int] = []
+    prev_space = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] in MARKDOWN_ESCAPE_CHARS:
+            index += 1
+            continue
+        if char.isspace():
+            if not prev_space:
+                chars.append(" ")
+                offsets.append(index)
+                prev_space = True
+        else:
+            chars.append(char.lower())
+            offsets.append(index)
+            prev_space = False
+        index += 1
+
+    start = 0
+    end = len(chars)
+    while start < end and chars[start] == " ":
+        start += 1
+    while end > start and chars[end - 1] == " ":
+        end -= 1
+    return "".join(chars[start:end]), offsets[start:end]
+
+
+def pptx_path_for_markdown(md_path: Path, md_dir: Path, pptx_dir: Path) -> Path | None:
+    relative_path = md_path.relative_to(md_dir).with_suffix(".pptx")
+    candidate = pptx_dir / relative_path
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def extract_pptx_slide_text_parts(pptx_path: Path) -> list[list[str]]:
+    try:
+        with zipfile.ZipFile(pptx_path) as archive:
+            slide_names = []
+            for name in archive.namelist():
+                match = PPTX_SLIDE_RE.fullmatch(name)
+                if match:
+                    slide_names.append((int(match.group("number")), name))
+            slide_names.sort()
+
+            slides: list[list[str]] = []
+            for _, name in slide_names:
+                try:
+                    root = ET.fromstring(archive.read(name))
+                except ET.ParseError:
+                    slides.append([])
+                    continue
+                parts = [
+                    elem.text.strip()
+                    for elem in root.iter()
+                    if elem.tag.endswith("}t") and elem.text and elem.text.strip()
+                ]
+                slides.append(parts)
+            return slides
+    except (OSError, zipfile.BadZipFile):
+        return []
+
+
+def slide_anchor_candidates(parts: list[str]) -> list[str]:
+    candidates = []
+    for part in parts:
+        candidate = normalize_for_match(part)
+        if len(candidate) >= 12 and re.search(r"[0-9a-z가-힣]", candidate):
+            candidates.append(candidate)
+
+    joined = normalize_for_match("\n".join(parts))
+    if len(joined) >= 20:
+        candidates.append(joined)
+
+    return sorted(set(candidates), key=len, reverse=True)
+
+
+def find_slide_starts(text: str, slides: list[list[str]]) -> list[tuple[int, int]]:
+    normalized_text, offsets = normalize_for_match_with_offsets(text)
+    if not normalized_text or not offsets:
+        return []
+
+    slide_starts: list[tuple[int, int]] = []
+    cursor = 0
+    for slide_number, parts in enumerate(slides, start=1):
+        candidates = slide_anchor_candidates(parts)
+        found = -1
+        matched_len = 0
+
+        for candidate in candidates:
+            found = normalized_text.find(candidate, cursor)
+            if found >= 0:
+                matched_len = len(candidate)
+                break
+
+        if found < 0:
+            for candidate in candidates:
+                found = normalized_text.find(candidate)
+                if found >= 0:
+                    matched_len = len(candidate)
+                    break
+
+        if found < 0:
+            continue
+
+        slide_starts.append((offsets[found], slide_number))
+        cursor = max(cursor, found + max(1, matched_len // 2))
+
+    slide_starts.sort()
+    deduped: list[tuple[int, int]] = []
+    seen_pages: set[int] = set()
+    for start_char, page in slide_starts:
+        if page in seen_pages:
+            continue
+        deduped.append((start_char, page))
+        seen_pages.add(page)
+    return deduped
+
+
+def infer_chunk_start_pages(
+    md_path: Path,
+    md_dir: Path,
+    pptx_dir: Path,
+    text: str,
+    chunks: list[tuple[int, int, str]],
+) -> list[int | None]:
+    pptx_path = pptx_path_for_markdown(md_path, md_dir, pptx_dir)
+    if pptx_path is None:
+        return [None] * len(chunks)
+
+    slides = extract_pptx_slide_text_parts(pptx_path)
+    slide_starts = find_slide_starts(text, slides)
+    if not slide_starts:
+        return [None] * len(chunks)
+
+    start_chars = [start for start, _ in slide_starts]
+    pages = [page for _, page in slide_starts]
+    chunk_pages: list[int | None] = []
+    for start_char, _, _ in chunks:
+        index = bisect_right(start_chars, start_char) - 1
+        chunk_pages.append(1 if index < 0 else pages[index])
+    return chunk_pages
 
 
 def find_markdown_files(md_dir: Path) -> list[Path]:
@@ -410,6 +569,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             chunk_index INTEGER NOT NULL,
             start_char INTEGER NOT NULL,
             end_char INTEGER NOT NULL,
+            start_page INTEGER,
             char_count INTEGER NOT NULL,
             content TEXT NOT NULL,
             embedding BLOB NOT NULL,
@@ -437,7 +597,19 @@ def init_schema(conn: sqlite3.Connection) -> None:
             ON documents(presenter);
         CREATE INDEX IF NOT EXISTS idx_chunks_document
             ON chunks(document_id, chunk_index);
+        CREATE INDEX IF NOT EXISTS idx_chunks_start_page
+            ON chunks(document_id, start_page);
         """
+    )
+    ensure_chunk_page_column(conn)
+
+
+def ensure_chunk_page_column(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}
+    if "start_page" not in columns:
+        conn.execute("ALTER TABLE chunks ADD COLUMN start_page INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chunks_start_page ON chunks(document_id, start_page)"
     )
 
 
@@ -496,14 +668,15 @@ def insert_chunks(
     document_id: int,
     metadata: dict[str, object],
     chunks: list[tuple[int, int, str]],
+    chunk_pages: list[int | None],
     embeddings: np.ndarray,
     embedding_dim: int,
     embedding_model: str,
 ) -> None:
     rows = []
     fts_rows = []
-    for chunk_index, ((start_char, end_char, content), embedding) in enumerate(
-        zip(chunks, embeddings)
+    for chunk_index, ((start_char, end_char, content), start_page, embedding) in enumerate(
+        zip(chunks, chunk_pages, embeddings)
     ):
         rows.append(
             (
@@ -511,6 +684,7 @@ def insert_chunks(
                 chunk_index,
                 start_char,
                 end_char,
+                start_page,
                 len(content),
                 content,
                 vector_to_blob(embedding),
@@ -523,9 +697,9 @@ def insert_chunks(
     conn.executemany(
         """
         INSERT INTO chunks (
-            document_id, chunk_index, start_char, end_char, char_count, content,
-            embedding, embedding_dim, embedding_dtype, embedding_model
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            document_id, chunk_index, start_char, end_char, start_page, char_count,
+            content, embedding, embedding_dim, embedding_dtype, embedding_model
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -560,6 +734,7 @@ def insert_chunks(
 
 def build_database(args: argparse.Namespace) -> int:
     md_dir = args.md_dir.resolve()
+    pptx_dir = args.pptx_dir.resolve()
     db_path = args.db_path.resolve()
 
     if not md_dir.is_dir():
@@ -587,7 +762,9 @@ def build_database(args: argparse.Namespace) -> int:
     reset_index_tables(conn)
 
     title_texts: list[str] = []
-    documents: list[tuple[Path, dict[str, object], str, list[tuple[int, int, str]]]] = []
+    documents: list[
+        tuple[Path, dict[str, object], str, list[tuple[int, int, str]], list[int | None]]
+    ] = []
 
     print(f"Reading Markdown files: {len(md_files)}")
     for md_path in md_files:
@@ -610,8 +787,9 @@ def build_database(args: argparse.Namespace) -> int:
             )
         else:
             chunks = split_into_chunks(text, args.chunk_chars, args.chunk_overlap)
+        chunk_pages = infer_chunk_start_pages(md_path, md_dir, pptx_dir, text, chunks)
         title_texts.append(str(metadata["title"]))
-        documents.append((md_path, metadata, text, chunks))
+        documents.append((md_path, metadata, text, chunks, chunk_pages))
 
     print("Encoding document titles")
     title_embeddings = encode_texts(
@@ -622,13 +800,13 @@ def build_database(args: argparse.Namespace) -> int:
     )
     embedding_dim = int(title_embeddings.shape[1])
 
-    total_chunks = sum(len(chunks) for _, _, _, chunks in documents)
+    total_chunks = sum(len(chunks) for _, _, _, chunks, _ in documents)
     print(f"Encoding chunks: {total_chunks}")
 
     indexed_docs = 0
     indexed_chunks = 0
     with conn:
-        for doc_index, ((md_path, metadata, text, chunks), title_embedding) in enumerate(
+        for doc_index, ((md_path, metadata, text, chunks, chunk_pages), title_embedding) in enumerate(
             zip(documents, title_embeddings),
             start=1,
         ):
@@ -654,6 +832,7 @@ def build_database(args: argparse.Namespace) -> int:
                 document_id=document_id,
                 metadata=metadata,
                 chunks=chunks,
+                chunk_pages=chunk_pages,
                 embeddings=chunk_embeddings,
                 embedding_dim=embedding_dim,
                 embedding_model=args.model_name,
@@ -680,6 +859,14 @@ def build_database(args: argparse.Namespace) -> int:
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
             ("source_md_dir", str(md_dir)),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("source_pptx_dir", str(pptx_dir)),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("chunk_start_page", "pptx_slide_text_match"),
         )
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",

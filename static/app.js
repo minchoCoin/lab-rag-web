@@ -358,6 +358,16 @@ function formatDate(doc) {
   return parts.length ? parts.map((v, i) => i === 0 ? v : String(v).padStart(2, '0')).join('-') : 'date unknown';
 }
 
+function formatSeminarType(value) {
+  const labels = {
+    lab_seminar: 'Lab seminar',
+    education_seminar: 'Education seminar',
+    thesis: 'Thesis',
+    other: 'Other',
+  };
+  return labels[value] || 'uncategorized';
+}
+
 async function loadDatabases() {
   const data = await api('/api/databases');
   state.dbs = data.databases;
@@ -399,7 +409,7 @@ async function loadDocuments() {
     button.type = 'button';
     button.innerHTML = `
       <div class="doc-title">${escapeHtml(doc.title)}</div>
-      <div class="doc-meta">${escapeHtml(formatDate(doc))} · ${escapeHtml(doc.presenter || 'unknown')}</div>
+      <div class="doc-meta">${escapeHtml(formatDate(doc))} · ${escapeHtml(doc.presenter || 'unknown')} · ${escapeHtml(formatSeminarType(doc.seminar_type))}</div>
       <div class="doc-meta">${escapeHtml(doc.relative_path)}</div>
     `;
     button.addEventListener('click', () => openDocument(doc.relative_path, doc.title));
@@ -480,7 +490,7 @@ function renderResults(results) {
     button.innerHTML = `
       <div class="result-score">${escapeHtml(row.search_type)} · ${Number(row.score).toFixed(4)} · chunk ${row.chunk_index}</div>
       <div class="doc-title">${escapeHtml(row.title)}</div>
-      <div class="doc-meta">${escapeHtml(formatDate(row))} · ${escapeHtml(row.presenter || 'unknown')}</div>
+      <div class="doc-meta">${escapeHtml(formatDate(row))} · ${escapeHtml(row.presenter || 'unknown')} · ${escapeHtml(formatSeminarType(row.seminar_type))}</div>
       <div class="doc-meta">${escapeHtml(row.snippet)}</div>
     `;
     button.addEventListener('click', () => openDocument(row.relative_path, row.title));

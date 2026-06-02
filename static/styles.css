@@ -168,6 +168,7 @@ h1 {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--input);
+  color: var(--text);
   padding: 9px 10px;
   cursor: pointer;
 }
@@ -178,6 +179,7 @@ h1 {
 }
 
 .doc-title {
+  color: var(--text);
   font-size: 13px;
   font-weight: 680;
   line-height: 1.3;
